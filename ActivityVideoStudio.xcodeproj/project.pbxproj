@@ -62,6 +62,12 @@
 		D30000010000000000000034 /* TextOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000013 /* TextOverlay.swift */; };
 		D30000010000000000000035 /* OverlayRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000008 /* OverlayRenderer.swift */; };
 		D30000010000000000000036 /* OverlaySettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000001000000000000000D /* OverlaySettings.swift */; };
+		E10000010000000000000134 /* EditorTimeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000010000000000000134; };
+		E10000010000000000000135 /* SyncPanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000010000000000000234; };
+		E10000010000000000000136 /* TimelineStripView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000010000000000000334; };
+		E10000010000000000000137 /* EditorTimeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000010000000000000134; };
+		E10000010000000000000138 /* EditorTimelineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000010000000000000434; };
+		E10000010000000000000139 /* TrimSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000014; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -111,6 +117,10 @@
 		D20000010000000000000031 /* LiveTextOverlayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveTextOverlayView.swift; sourceTree = "<group>"; };
 		D20000010000000000000032 /* PreviewOverlayLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewOverlayLayout.swift; sourceTree = "<group>"; };
 		D20000010000000000000033 /* PreviewOverlayLayoutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewOverlayLayoutTests.swift; sourceTree = "<group>"; };
+		E20000010000000000000134 /* EditorTimeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorTimeline.swift; sourceTree = "<group>"; };
+		E20000010000000000000234 /* SyncPanelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncPanelView.swift; sourceTree = "<group>"; };
+		E20000010000000000000334 /* TimelineStripView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelineStripView.swift; sourceTree = "<group>"; };
+		E20000010000000000000434 /* EditorTimelineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorTimelineTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -149,6 +159,8 @@
 		A40000010000000000000004 /* Views */ = {
 			isa = PBXGroup;
 			children = (
+				E20000010000000000000334 /* TimelineStripView.swift */,
+				E20000010000000000000234 /* SyncPanelView.swift */,
 				A20000010000000000000002 /* ContentView.swift */,
 				A20000010000000000000009 /* VideoPlayerView.swift */,
 				A2000001000000000000000A /* OverlayView.swift */,
@@ -171,6 +183,7 @@
 		A40000010000000000000005 /* Models */ = {
 			isa = PBXGroup;
 			children = (
+				E20000010000000000000134 /* EditorTimeline.swift */,
 				A20000010000000000000003 /* FITDataPoint.swift */,
 
 				A20000010000000000000022 /* ElevationProfile.swift */,
@@ -217,6 +230,7 @@
 		B40000010000000000000001 /* ActivityVideoStudioTests */ = {
 			isa = PBXGroup;
 			children = (
+				E20000010000000000000434 /* EditorTimelineTests.swift */,
 				B20000010000000000000001 /* FITTestFixtures.swift */,
 				B20000010000000000000004 /* FITDataPointTests.swift */,
 				B20000010000000000000005 /* FITMergerTests.swift */,
@@ -308,6 +322,9 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E10000010000000000000136 /* TimelineStripView.swift in Sources */,
+				E10000010000000000000135 /* SyncPanelView.swift in Sources */,
+				E10000010000000000000134 /* EditorTimeline.swift in Sources */,
 				A10000010000000000000001 /* ActivityVideoStudioApp.swift in Sources */,
 				A10000010000000000000002 /* ContentView.swift in Sources */,
 				A10000010000000000000003 /* FITDataPoint.swift in Sources */,
@@ -347,6 +364,9 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E10000010000000000000139 /* TrimSettings.swift in Sources */,
+				E10000010000000000000138 /* EditorTimelineTests.swift in Sources */,
+				E10000010000000000000137 /* EditorTimeline.swift in Sources */,
 				B10000010000000000000001 /* FITTestFixtures.swift in Sources */,
 				B10000010000000000000008 /* FITDataPointTests.swift in Sources */,
 				B10000010000000000000009 /* FITMergerTests.swift in Sources */,

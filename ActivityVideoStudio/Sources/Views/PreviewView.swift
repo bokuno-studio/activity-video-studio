@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 struct PreviewView: View {
     @StateObject private var viewModel = PreviewViewModel()
     @State private var exportViewModel: ExportViewModel?
-    @State private var rightPanelTab: RightPanelTab = .trim
+    @State private var rightPanelTab: RightPanelTab = .sync
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var showRightPanel = true
     @FocusState private var isTextFieldFocused: Bool
@@ -27,6 +27,7 @@ struct PreviewView: View {
     private static let supportedVideoExtensions: Set<String> = ["mp4", "mov", "m4v"]
 
     enum RightPanelTab: String, CaseIterable {
+        case sync = "同期"
         case trim = "トリム"
         case textOverlay = "テキスト"
         case chapters = "チャプター"
@@ -72,6 +73,17 @@ struct PreviewView: View {
                 message: Text(alert.message),
                 dismissButton: .default(Text("閉じる"))
             )
+        }
+        .alert("GPS軌跡の一致を確認してください", isPresented: Binding(
+            get: { viewModel.pendingGPSAlignment != nil },
+            set: { if !$0 { viewModel.pendingGPSAlignment = nil } }
+        )) {
+            Button("補正を適用") {
+                if let result = viewModel.pendingGPSAlignment { viewModel.applyGPSAlignment(result) }
+            }
+            Button("キャンセル", role: .cancel) { viewModel.pendingGPSAlignment = nil }
+        } message: {
+            Text((viewModel.pendingGPSAlignment?.summary ?? "") + "\n距離の中央値が50mを超えるか、比較できるGPS記録がありません。補正を適用しますか？")
         }
         .onAppear {
             AppTerminationCoordinator.shared.register(
@@ -140,13 +152,21 @@ struct PreviewView: View {
             }
 
             ToolbarItem(placement: .primaryAction) {
+                Button { presentImportPanel() } label: {
+                    Label("素材を追加", systemImage: "plus").labelStyle(.titleAndIcon)
+                }
+                .disabled(viewModel.isLoading)
+            }
+
+            ToolbarItem(placement: .primaryAction) {
                 Button {
                     presentExport()
                 } label: {
-                    Label("エクスポート", systemImage: "square.and.arrow.up")
+                    Text("書き出す…")
                 }
-                .help("エクスポート (⌘E)")
-                .accessibilityLabel("エクスポート")
+                .buttonStyle(.borderedProminent)
+                .help("書き出す (⌘E)")
+                .accessibilityLabel("書き出す…")
                 .disabled(!canPresentExport)
             }
         }
@@ -272,6 +292,8 @@ struct PreviewView: View {
 
             ScrollView {
                 switch rightPanelTab {
+                case .sync:
+                    SyncPanelView(viewModel: viewModel, isTextFocused: $isTextFieldFocused)
                 case .trim:
                     TrimView(
                         trimSettings: $viewModel.trimSettings,
@@ -394,48 +416,7 @@ struct PreviewView: View {
                     .foregroundStyle(.secondary)
                     .frame(minWidth: 48, alignment: .trailing)
 
-                ZStack {
-                    Slider(value: Binding(
-                        get: { viewModel.currentTime },
-                        set: { viewModel.currentTime = $0 }
-                    ), in: 0...totalDuration) { editing in
-                        if editing {
-                            viewModel.beginSeeking()
-                        } else {
-                            viewModel.seek(to: viewModel.currentTime)
-                        }
-                    }
-                    .controlSize(.small)
-                    .disabled(playbackControlsDisabled)
-                    .accessibilityLabel("再生位置")
-                    .accessibilityValue("\(formatTime(viewModel.currentTime)) / \(formatTime(totalDuration))")
-
-                    GeometryReader { geo in
-                        let trimInfo = viewModel.trimRangesForSeekbar()
-                        ForEach(Array(trimInfo.enumerated()), id: \.offset) { _, range in
-                            if range.widthFrac > 0 {
-                                Rectangle()
-                                    .fill(Color.red.opacity(0.3))
-                                    .frame(width: geo.size.width * range.widthFrac)
-                                    .offset(x: geo.size.width * range.startFrac)
-                                    .allowsHitTesting(false)
-                            }
-                        }
-                    }
-                    .allowsHitTesting(false)
-
-                    // Chapter markers on seekbar (absolute time)
-                    GeometryReader { geo in
-                        ForEach(viewModel.chapterMarkers) { marker in
-                            let frac = min(max(marker.time / totalDuration, 0), 1)
-                            Rectangle()
-                                .fill(Color.orange)
-                                .frame(width: 2, height: geo.size.height)
-                                .offset(x: geo.size.width * CGFloat(frac))
-                        }
-                    }
-                    .allowsHitTesting(false)
-                }
+                TimelineStripView(viewModel: viewModel, disabled: playbackControlsDisabled)
 
                 Text(formatTime(totalDuration))
                     .font(.caption2.monospacedDigit())
@@ -519,108 +500,7 @@ struct PreviewView: View {
                 }
             }
 
-            if viewModel.fitLoaded {
-                syncControlsRow
-                if let message = viewModel.gpsAlignmentMessage {
-                    Text(message)
-                        .font(.caption)
-                        .textSelection(.enabled)
-                }
-            }
-        }
-    }
 
-    private var syncControlsRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                Button(viewModel.isAligningGPS ? "GPSを確認中…" : "カメラのGPSで合わせる") {
-                    Task { await viewModel.alignCameraGPS() }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(viewModel.isAligningGPS || !viewModel.videoLoaded || !viewModel.fitLoaded)
-                if viewModel.gpsPreviousOffset != nil {
-                    Button("GPS補正を取り消す") { viewModel.undoGPSAlignment() }
-                        .controlSize(.small)
-                }
-                Button {
-                    viewModel.alignFitStartToCurrentFrame()
-                } label: {
-                    Text("ここをFIT開始に")
-                        .font(.caption2.weight(.medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("いま表示しているフレームを活動の開始（0:00 / 0km）に合わせます。スタート地点までスクラブして押し、±で微調整してください")
-                .accessibilityLabel("ここをFIT開始にする")
-                .accessibilityHint("現在の再生位置をFIT活動の開始時刻に合わせます")
-
-                Divider().frame(height: 16)
-
-                Text("同期")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-
-                Stepper("同期オフセット", value: syncOffsetBinding, step: 0.5)
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .accessibilityLabel("同期オフセットを0.5秒単位で調整")
-
-                TextField("秒", value: syncOffsetBinding, format: .number.precision(.fractionLength(1)))
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption2.monospacedDigit())
-                    .frame(width: 72)
-                    .multilineTextAlignment(.trailing)
-                    .focused($isTextFieldFocused)
-                    .accessibilityLabel("同期オフセット秒")
-                Text("秒")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-
-                if let candidateLabel = viewModel.timeZoneCorrectionCandidateLabel {
-                    Button {
-                        viewModel.applyTimeZoneCorrectionCandidate()
-                    } label: {
-                        Label(candidateLabel, systemImage: "clock.arrow.circlepath")
-                            .font(.caption2.weight(.medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("FITの時間範囲に合うタイムゾーン補正候補を同期オフセットに適用")
-                    .accessibilityLabel(candidateLabel)
-                }
-
-                syncNudgeButton("−1m", delta: -60)
-                syncNudgeButton("−10s", delta: -10)
-                syncNudgeButton("−", delta: -0.5)
-
-                Text(viewModel.videoStartDescription() ?? "—")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .frame(minWidth: 150, alignment: .center)
-                    .help("オフセット適用後の動画先頭の時刻。ここがFITの活動中の時刻と一致すれば同期OK")
-                    .accessibilityLabel("同期後の動画先頭時刻")
-                    .accessibilityValue(viewModel.videoStartDescription() ?? "未設定")
-
-                syncNudgeButton("＋", delta: 0.5)
-                syncNudgeButton("+10s", delta: 10)
-                syncNudgeButton("+1m", delta: 60)
-            }
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .frame(minHeight: 32)
-        .alert("GPS軌跡の一致を確認してください", isPresented: Binding(
-            get: { viewModel.pendingGPSAlignment != nil },
-            set: { if !$0 { viewModel.pendingGPSAlignment = nil } }
-        )) {
-            Button("補正を適用") {
-                if let result = viewModel.pendingGPSAlignment { viewModel.applyGPSAlignment(result) }
-            }
-            Button("キャンセル", role: .cancel) { viewModel.pendingGPSAlignment = nil }
-        } message: {
-            Text((viewModel.pendingGPSAlignment?.summary ?? "") + "\n距離の中央値が50mを超えるか、比較できるGPS記録がありません。補正を適用しますか？")
         }
     }
 
@@ -628,13 +508,6 @@ struct PreviewView: View {
         Binding(
             get: { viewModel.playbackRate },
             set: { viewModel.setPlaybackRate($0) }
-        )
-    }
-
-    private var syncOffsetBinding: Binding<Double> {
-        Binding(
-            get: { viewModel.syncOffset },
-            set: { viewModel.updateSyncOffset($0) }
         )
     }
 
@@ -727,61 +600,76 @@ struct PreviewView: View {
                 return
             }
 
-            var videoURLs: [URL] = []
-            var unsupportedNames: [String] = []
-            var duplicateNames: [String] = []
-            var seenDropKeys = Set<String>()
-            let existingVideoKeys = Set(viewModel.videoURLs.map { resolvedFileKey(for: $0) })
-            var existingFITKeys = Set(viewModel.fitURLs.map { resolvedFileKey(for: $0) })
+            await importFiles(droppedFiles.urls, failedCount: droppedFiles.failedCount)
+        }
+    }
 
-            for url in droppedFiles.urls {
-                let resolvedURL = resolvedFileURL(for: url)
-                let key = resolvedFileKey(for: resolvedURL)
-                guard seenDropKeys.insert(key).inserted else {
+    private func presentImportPanel() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = Self.supportedDropContentTypes
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.begin { response in
+            guard response == .OK else { return }
+            Task { @MainActor in await importFiles(panel.urls) }
+        }
+    }
+
+    private func importFiles(_ urls: [URL], failedCount: Int = 0) async {
+        var videoURLs: [URL] = []
+        var unsupportedNames: [String] = []
+        var duplicateNames: [String] = []
+        var seenDropKeys = Set<String>()
+        let existingVideoKeys = Set(viewModel.videoURLs.map { resolvedFileKey(for: $0) })
+        var existingFITKeys = Set(viewModel.fitURLs.map { resolvedFileKey(for: $0) })
+
+        for url in urls {
+            let resolvedURL = resolvedFileURL(for: url)
+            let key = resolvedFileKey(for: resolvedURL)
+            guard seenDropKeys.insert(key).inserted else {
+                duplicateNames.append(resolvedURL.lastPathComponent)
+                continue
+            }
+
+            switch droppedFileKind(for: resolvedURL) {
+            case .fit:
+                if existingFITKeys.contains(key) {
                     duplicateNames.append(resolvedURL.lastPathComponent)
-                    continue
+                } else {
+                    viewModel.loadFITFile(url: resolvedURL)
+                    existingFITKeys.insert(key)
                 }
-
-                switch droppedFileKind(for: resolvedURL) {
-                case .fit:
-                    if existingFITKeys.contains(key) {
-                        duplicateNames.append(resolvedURL.lastPathComponent)
-                    } else {
-                        viewModel.loadFITFile(url: resolvedURL)
-                        existingFITKeys.insert(key)
-                    }
-                case .video:
-                    if existingVideoKeys.contains(key) {
-                        duplicateNames.append(resolvedURL.lastPathComponent)
-                    } else {
-                        videoURLs.append(resolvedURL)
-                    }
-                case nil:
-                    unsupportedNames.append(resolvedURL.lastPathComponent)
+            case .video:
+                if existingVideoKeys.contains(key) {
+                    duplicateNames.append(resolvedURL.lastPathComponent)
+                } else {
+                    videoURLs.append(resolvedURL)
                 }
+            case nil:
+                unsupportedNames.append(resolvedURL.lastPathComponent)
             }
+        }
 
-            if !videoURLs.isEmpty {
-                await viewModel.loadVideos(urls: videoURLs)
-            }
+        if !videoURLs.isEmpty {
+            await viewModel.loadVideos(urls: videoURLs)
+        }
 
-            var messages: [String] = []
-            if droppedFiles.failedCount > 0 {
-                messages.append("ドロップされた項目のうち \(droppedFiles.failedCount) 件のファイルURLを取得できませんでした。")
-            }
-            if !unsupportedNames.isEmpty {
-                messages.append("\(unsupportedNames.joined(separator: ", ")) は読み込めません。対応形式は .fit / .zip / .mp4 / .mov / .m4v です。")
-            }
-            if !duplicateNames.isEmpty {
-                messages.append("\(duplicateNames.joined(separator: ", ")) はすでに追加済みのためスキップしました。")
-            }
+        var messages: [String] = []
+        if failedCount > 0 {
+            messages.append("ドロップされた項目のうち \(failedCount) 件のファイルURLを取得できませんでした。")
+        }
+        if !unsupportedNames.isEmpty {
+            messages.append("\(unsupportedNames.joined(separator: ", ")) は読み込めません。対応形式は .fit / .zip / .mp4 / .mov / .m4v です。")
+        }
+        if !duplicateNames.isEmpty {
+            messages.append("\(duplicateNames.joined(separator: ", ")) はすでに追加済みのためスキップしました。")
+        }
 
-            if !messages.isEmpty {
-                viewModel.showError(
-                    title: "一部のファイルを読み込めませんでした",
-                    message: messages.joined(separator: "\n")
-                )
-            }
+        if !messages.isEmpty {
+            viewModel.showError(
+                title: "一部のファイルを読み込めませんでした",
+                message: messages.joined(separator: "\n")
+            )
         }
     }
 
@@ -853,40 +741,7 @@ struct PreviewView: View {
         String(format: rate == Float(Int(rate)) ? "%.0f" : "%.1f", rate)
     }
 
-    @ViewBuilder
-    private func syncNudgeButton(_ label: String, delta: Double) -> some View {
-        Button {
-            viewModel.updateSyncOffset(viewModel.syncOffset + delta)
-        } label: {
-            Text(label)
-                .font(.caption2.weight(.semibold))
-                .frame(minWidth: 28, minHeight: 28)
-        }
-        .buttonStyle(.borderless)
-        .contentShape(Rectangle())
-        .help(syncNudgeHelp(delta: delta))
-        .accessibilityLabel(syncNudgeAccessibilityLabel(delta: delta))
-    }
 
-    private func syncNudgeAccessibilityLabel(delta: Double) -> String {
-        let direction = delta < 0 ? "戻す" : "進める"
-        return "同期を\(formatNudgeAmount(abs(delta)))\(direction)"
-    }
-
-    private func syncNudgeHelp(delta: Double) -> String {
-        let direction = delta < 0 ? "戻します" : "進めます"
-        return "同期を\(formatNudgeAmount(abs(delta)))\(direction)"
-    }
-
-    private func formatNudgeAmount(_ seconds: Double) -> String {
-        if seconds >= 60 {
-            return "\(Int(seconds / 60))分"
-        }
-        if seconds == floor(seconds) {
-            return "\(Int(seconds))秒"
-        }
-        return String(format: "%.1f秒", seconds)
-    }
 }
 
 #if false

@@ -17,59 +17,22 @@ struct TrimView: View {
     private static let durationFormatter = TrimDurationFormatter()
     private static let minimumOutputDuration: TimeInterval = 0.5
 
-    private var totalDuration: TimeInterval {
-        videoDurations.reduce(0, +)
+    private var timeline: TrimTimeline {
+        TrimTimeline(trimSettings: trimSettings, durations: videoDurations)
     }
-
-    private var firstSegmentDuration: TimeInterval {
-        videoDurations.first ?? 0
-    }
-
-    private var startPosition: TimeInterval {
-        guard !trimSettings.isEmpty else { return 0 }
-        return min(max(trimSettings[0].startTrim, 0), firstSegmentDuration)
-    }
-
-    private var totalEndTrim: TimeInterval {
-        trimSettings.indices.reduce(0) { total, index in
-            guard index < videoDurations.count else { return total }
-            return total + min(max(trimSettings[index].endTrim, 0), max(videoDurations[index], 0))
-        }
-    }
-
-    private var endPosition: TimeInterval {
-        min(max(totalDuration - totalEndTrim, minimumEndPosition), totalDuration)
-    }
-
-    private var minimumEndPosition: TimeInterval {
-        min(totalDuration, startPosition + Self.minimumOutputDuration)
-    }
-
-    private var startPositionRange: ClosedRange<TimeInterval> {
-        let firstEndTrim = trimSettings.isEmpty ? 0 : trimSettings[0].endTrim
-        let segmentLimit = max(0, firstSegmentDuration - max(firstEndTrim, 0) - Self.minimumOutputDuration)
-        let timelineLimit = max(0, endPosition - Self.minimumOutputDuration)
-        let upperBound = min(segmentLimit, timelineLimit)
-        return 0...max(0, upperBound)
-    }
-
-    private var endPositionRange: ClosedRange<TimeInterval> {
-        let lowerBound = min(max(0, minimumEndPosition), totalDuration)
-        return lowerBound...max(lowerBound, totalDuration)
-    }
+    private var totalDuration: TimeInterval { timeline.totalDuration }
+    private var startPosition: TimeInterval { timeline.startPosition }
+    private var totalEndTrim: TimeInterval { timeline.totalEndTrim }
+    private var endPosition: TimeInterval { timeline.endPosition }
+    private var startPositionRange: ClosedRange<TimeInterval> { timeline.startPositionRange }
+    private var endPositionRange: ClosedRange<TimeInterval> { timeline.endPositionRange }
 
     private var startPositionBinding: Binding<TimeInterval> {
-        Binding(
-            get: { startPosition },
-            set: { newValue in
-                guard !trimSettings.isEmpty else { return }
-                let clamped = clampedTime(newValue, to: startPositionRange)
-                trimSettings[0].startTrim = clamped
-                if endPosition < clamped + Self.minimumOutputDuration {
-                    applyEndPosition(clamped + Self.minimumOutputDuration)
-                }
-            }
-        )
+        Binding(get: { startPosition }, set: { value in
+            var timeline = timeline
+            timeline.setStartPosition(value)
+            trimSettings = timeline.trimSettings
+        })
     }
 
     private var totalEndTrimBinding: Binding<TimeInterval> {
@@ -274,19 +237,11 @@ struct TrimView: View {
     }
 
     private func applyEndPosition(_ position: TimeInterval) {
-        let usableCount = min(trimSettings.count, videoDurations.count)
-        guard usableCount > 0 else { return }
-
-        let clampedPosition = clampedTime(position, to: endPositionRange)
-        var remainingEndTrim = max(0, totalDuration - clampedPosition)
-
-        for index in stride(from: usableCount - 1, through: 0, by: -1) {
-            let duration = max(videoDurations[index], 0)
-            let trim = min(remainingEndTrim, duration)
-            trimSettings[index].endTrim = trim
-            remainingEndTrim -= trim
-        }
+        var timeline = timeline
+        timeline.setEndPosition(position)
+        trimSettings = timeline.trimSettings
     }
+
 }
 
 /// Visual bar showing the trim range with draggable handles.

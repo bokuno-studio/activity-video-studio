@@ -685,6 +685,7 @@ final class PreviewViewModel: ObservableObject {
         invalidateGPSAlignment()
         syncOffset = 0
         timeSync = nil
+        timelineProfiles.removeAll()
         overlayRenderer = nil
         segmentDurations = []
         videoNativeWidth = 0
@@ -1907,7 +1908,58 @@ final class PreviewViewModel: ObservableObject {
 
     // MARK: - Private
 
+    var trimTimeline: TrimTimeline {
+        TrimTimeline(trimSettings: trimSettings, durations: segmentDurations)
+    }
+
+    func setTimelineTrimPosition(_ position: TimeInterval, isStart: Bool, commit: Bool) {
+        var timeline = trimTimeline
+        if isStart { timeline.setStartPosition(position) } else { timeline.setEndPosition(position) }
+        trimSettings = timeline.trimSettings
+        let target = isStart ? timeline.startPosition : timeline.endPosition
+        if commit { commitTrimSeek(to: target) } else { previewTrimSeek(to: target) }
+    }
+
+    var syncStatus: SyncStatus {
+        SyncStatus.evaluate(
+            segments: timeSync?.segments.map { ($0.fitStartTime, $0.metadata.duration) } ?? [],
+            activityStart: fitDataPoints.first?.timestamp, activityEnd: fitDataPoints.last?.timestamp
+        )
+    }
+
+    func resetToCaptureTimeSync() {
+        updateSyncOffset(0)
+        didApplyDefaultFITStartAlignment = false
+        applyDefaultFITStartAlignmentIfPossible()
+    }
+
+    private var timelineProfiles: [TimelineMetric: TimelineProfile] = [:]
+    private var profileDurations: [TimeInterval] = []
+    private var profileTotalDuration: TimeInterval = -1
+
+    func timelineProfile(metric: TimelineMetric) -> TimelineProfile {
+        if profileDurations != segmentDurations || profileTotalDuration != duration {
+            timelineProfiles.removeAll()
+            profileDurations = segmentDurations
+            profileTotalDuration = duration
+        }
+        if let cached = timelineProfiles[metric] { return cached }
+        let profile = TimelineProfile.sample(count: 400, duration: duration, metric: metric) { time in
+            let (index, localTime) = self.resolveSegment(globalTime: time)
+            guard let sync = self.timeSync,
+                  let date = sync.activityTime(segmentIndex: index, playbackTime: localTime),
+                  let first = self.fitDataPoints.first?.timestamp,
+                  let last = self.fitDataPoints.last?.timestamp,
+                  date >= first, date <= last,
+                  sync.recordingState(segmentIndex: index, playbackTime: localTime) == .recording else { return nil }
+            return sync.dataPoint(segmentIndex: index, playbackTime: localTime)
+        }
+        timelineProfiles[metric] = profile
+        return profile
+    }
+
     private func setupTimeSync() {
+        timelineProfiles.removeAll()
         invalidateGPSAlignment()
         timeSync = TimeSync(dataPoints: fitDataPoints)
 
