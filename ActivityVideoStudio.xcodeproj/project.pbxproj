@@ -68,6 +68,9 @@
 		E10000010000000000000137 /* EditorTimeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000010000000000000134; };
 		E10000010000000000000138 /* EditorTimelineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000010000000000000434; };
 		E10000010000000000000139 /* TrimSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000014; };
+        F13500000000000000000001 = {isa = PBXBuildFile; fileRef = F13500000000000000000003; };
+        F13500000000000000000002 = {isa = PBXBuildFile; fileRef = F13500000000000000000003; };
+        F13500000000000000000004 = {isa = PBXBuildFile; fileRef = A2000001000000000000001B; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -121,6 +124,7 @@
 		E20000010000000000000234 /* SyncPanelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncPanelView.swift; sourceTree = "<group>"; };
 		E20000010000000000000334 /* TimelineStripView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelineStripView.swift; sourceTree = "<group>"; };
 		E20000010000000000000434 /* EditorTimelineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorTimelineTests.swift; sourceTree = "<group>"; };
+        F13500000000000000000003 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectDocument.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -184,6 +188,7 @@
 			isa = PBXGroup;
 			children = (
 				E20000010000000000000134 /* EditorTimeline.swift */,
+                F13500000000000000000003,
 				A20000010000000000000003 /* FITDataPoint.swift */,
 
 				A20000010000000000000022 /* ElevationProfile.swift */,
@@ -325,6 +330,7 @@
 				E10000010000000000000136 /* TimelineStripView.swift in Sources */,
 				E10000010000000000000135 /* SyncPanelView.swift in Sources */,
 				E10000010000000000000134 /* EditorTimeline.swift in Sources */,
+                F13500000000000000000001,
 				A10000010000000000000001 /* ActivityVideoStudioApp.swift in Sources */,
 				A10000010000000000000002 /* ContentView.swift in Sources */,
 				A10000010000000000000003 /* FITDataPoint.swift in Sources */,
@@ -367,6 +373,8 @@
 				E10000010000000000000139 /* TrimSettings.swift in Sources */,
 				E10000010000000000000138 /* EditorTimelineTests.swift in Sources */,
 				E10000010000000000000137 /* EditorTimeline.swift in Sources */,
+                F13500000000000000000002,
+                F13500000000000000000004,
 				B10000010000000000000001 /* FITTestFixtures.swift in Sources */,
 				B10000010000000000000008 /* FITDataPointTests.swift in Sources */,
 				B10000010000000000000009 /* FITMergerTests.swift in Sources */,

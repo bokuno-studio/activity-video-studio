@@ -84,10 +84,14 @@ class AVPlayerView: NSView {
 
     func publishVideoRect() {
         let rect = normalizedVideoRect()
+        // A transient layout pass during inspector changes can report an empty
+        // video rect. Keep the last valid geometry while the same item is loaded.
+        if rect.isEmpty && player?.currentItem != nil && !lastPublishedVideoRect.isNull { return }
         guard !rect.isNearlyEqual(to: lastPublishedVideoRect) else { return }
         lastPublishedVideoRect = rect
         DispatchQueue.main.async { [weak self] in
-            self?.onVideoRectChange?(rect)
+            guard let self, rect == self.lastPublishedVideoRect else { return }
+            self.onVideoRectChange?(rect)
         }
     }
 

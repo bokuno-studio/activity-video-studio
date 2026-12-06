@@ -75,6 +75,102 @@ struct TrimTimeline {
     }
 }
 
+/// A removed half-open interval on the original combined video timeline.
+struct CutRange: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var start: TimeInterval
+    var end: TimeInterval
+}
+
+/// The sole source of time mapping for preview, export, text and chapters.
+struct EditedTimeline {
+    struct Segment: Equatable {
+        let sourceIndex: Int
+        let sourceStart: TimeInterval
+        let absoluteStart: TimeInterval
+        let duration: TimeInterval
+        let outputStart: TimeInterval
+        var absoluteEnd: TimeInterval { absoluteStart + duration }
+    }
+
+    let cuts: [CutRange]
+    let segments: [Segment]
+    var duration: TimeInterval { segments.reduce(0) { $0 + $1.duration } }
+
+    init(durations: [TimeInterval], trims: [TrimSettings], cuts: [CutRange]) {
+        var bases: [(Int, Double, Double, Double)] = []
+        var cursor = 0.0
+        for (index, rawDuration) in durations.enumerated() {
+            let duration = rawDuration.isFinite ? max(0, rawDuration) : 0
+            let trim = index < trims.count ? trims[index] : TrimSettings()
+            let start = min(max(trim.startTrim.isFinite ? trim.startTrim : 0, 0), duration)
+            let end = max(start, duration - min(max(trim.endTrim.isFinite ? trim.endTrim : 0, 0), duration))
+            if end > start { bases.append((index, cursor, cursor + start, cursor + end)) }
+            cursor += duration
+        }
+        // Normalize before clipping so tiny fragments at a clip boundary still disappear.
+        var merged: [CutRange] = []
+        let valid = cuts.filter { $0.start.isFinite && $0.end.isFinite && $0.end - $0.start >= 0.5 }
+            .sorted { $0.start < $1.start }
+        for cut in valid {
+            if let last = merged.last, cut.start <= last.end {
+                merged[merged.count - 1].end = max(last.end, cut.end)
+            } else { merged.append(cut) }
+        }
+        let lower = bases.first?.2 ?? 0
+        let upper = bases.last?.3 ?? 0
+        self.cuts = merged.compactMap { cut in
+            let start = max(lower, cut.start), end = min(upper, cut.end)
+            guard end - start >= 0.5, bases.contains(where: { min($0.3, end) > max($0.2, start) }) else { return nil }
+            return CutRange(id: cut.id, start: start, end: end)
+        }
+        var result: [Segment] = []
+        var output = 0.0
+        for (index, offset, start, end) in bases {
+            var position = start
+            func append(_ a: Double, _ b: Double) {
+                guard b > a else { return }
+                result.append(Segment(sourceIndex: index, sourceStart: a - offset,
+                                      absoluteStart: a, duration: b - a, outputStart: output))
+                output += b - a
+            }
+            for cut in self.cuts where cut.end > start && cut.start < end {
+                append(position, max(position, min(cut.start, end)))
+                position = max(position, min(cut.end, end))
+            }
+            append(position, end)
+        }
+        segments = result
+    }
+
+    /// Removed positions collapse to the join; chapters therefore move to the next frame.
+    func outputTime(forSource time: TimeInterval) -> TimeInterval {
+        guard time.isFinite else { return 0 }
+        for segment in segments {
+            if time < segment.absoluteEnd {
+                return segment.outputStart + max(0, time - segment.absoluteStart)
+            }
+        }
+        return duration
+    }
+
+    /// At a join select the next retained source frame, never the removed interval.
+    func sourceTime(forOutput time: TimeInterval) -> TimeInterval {
+        let target = time.isFinite ? max(0, time) : 0
+        for segment in segments where target < segment.outputStart + segment.duration {
+            return segment.absoluteStart + max(0, target - segment.outputStart)
+        }
+        return segments.last?.absoluteEnd ?? 0
+    }
+
+    func nextPlayableTime(at time: TimeInterval) -> TimeInterval? {
+        for segment in segments where time < segment.absoluteEnd {
+            return max(time, segment.absoluteStart)
+        }
+        return nil
+    }
+}
+
 struct SyncStatus {
     enum Kind { case covered, partial, outside, unknown }
     let kind: Kind

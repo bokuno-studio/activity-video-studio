@@ -14,6 +14,9 @@ struct PreviewView: View {
     @FocusState private var isTextFieldFocused: Bool
     @FocusState private var focusedChapterMarkerID: ChapterMarker.ID?
     @State private var trimFieldEditing = false
+    @State private var seekText = ""
+    @State private var editingSeekTime = false
+    @FocusState private var seekTextFocused: Bool
     @State private var selectedTextOverlayID: TextOverlay.ID?
     @State private var videoDisplayRect: CGRect = .zero
     @State private var appLifecycleOwnerID = UUID()
@@ -171,14 +174,14 @@ struct PreviewView: View {
             }
         }
         // Keyboard shortcuts (disabled when editing text or a front modal is open)
-        .onKeyPress(.leftArrow) {
+        .onKeyPress(keys: [.leftArrow], phases: .down) { press in
             guard !previewShortcutsSuspended, viewModel.canControlPlayback else { return .ignored }
-            viewModel.skipBackward()
+            viewModel.skipBackward(press.modifiers.contains(.shift) ? 10 : 1)
             return .handled
         }
-        .onKeyPress(.rightArrow) {
+        .onKeyPress(keys: [.rightArrow], phases: .down) { press in
             guard !previewShortcutsSuspended, viewModel.canControlPlayback else { return .ignored }
-            viewModel.skipForward()
+            viewModel.skipForward(press.modifiers.contains(.shift) ? 10 : 1)
             return .handled
         }
     }
@@ -299,15 +302,17 @@ struct PreviewView: View {
                         trimSettings: $viewModel.trimSettings,
                         videoNames: viewModel.videoURLs.map { $0.lastPathComponent },
                         videoDurations: viewModel.videoMetadatas.map { $0.duration },
+                        cutRanges: viewModel.cutRanges,
                         onPreviewSeek: { time in viewModel.previewTrimSeek(to: time) },
                         onCommitSeek: { time in viewModel.commitTrimSeek(to: time) },
                         onEditingChanged: { trimFieldEditing = $0 }
                     )
+                    CutRangesView(viewModel: viewModel, onEditingChanged: { trimFieldEditing = $0 })
                 case .textOverlay:
                     TextOverlayEditView(
                         overlays: $viewModel.textOverlays,
                         selectedOverlayID: $selectedTextOverlayID,
-                        videoDuration: viewModel.duration,
+                        videoDuration: viewModel.trimmedTotalDuration(),
                         isTextFocused: $isTextFieldFocused
                     )
                 case .chapters:
@@ -337,8 +342,10 @@ struct PreviewView: View {
                     }
             }
         }
-        .background(.regularMaterial)
-        .inspectorColumnWidth(min: 320, ideal: 340, max: 380)
+        .frame(minWidth: 340, maxWidth: 340, maxHeight: .infinity, alignment: .top)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .inspectorColumnWidth(340)
+        .transaction { $0.animation = nil }
         .onChange(of: rightPanelTab) { _, tab in
             if tab != .chapters {
                 clearChapterMarkerFocus()
@@ -357,10 +364,12 @@ struct PreviewView: View {
             saveProject: { viewModel.presentSaveProjectPanel() },
             exportVideo: { presentExport() },
             seekToTrimStart: { viewModel.seekToTrimStart() },
-            skipBackward5: { viewModel.skipBackward() },
-            skipForward5: { viewModel.skipForward() },
+            skipBackward1: { viewModel.skipBackward() },
+            skipForward1: { viewModel.skipForward() },
             skipBackward10: { viewModel.skipBackward(10) },
             skipForward10: { viewModel.skipForward(10) },
+            stepBackward: { viewModel.stepFrame(-1) },
+            stepForward: { viewModel.stepFrame(1) },
             togglePlayback: { viewModel.togglePlayback() },
             cyclePlaybackRate: { viewModel.cyclePlaybackRate() },
             addChapterMarker: { addChapterMarker() }
@@ -376,7 +385,7 @@ struct PreviewView: View {
     }
 
     private var previewShortcutsSuspended: Bool {
-        isTextFieldFocused || focusedChapterMarkerID != nil || trimFieldEditing || frontModalPresented
+        editingSeekTime || seekTextFocused || isTextFieldFocused || focusedChapterMarkerID != nil || trimFieldEditing || frontModalPresented
     }
 
     private func presentExport() {
@@ -405,26 +414,38 @@ struct PreviewView: View {
     // MARK: - Controls bar (compact)
 
     private var controlsBar: some View {
-        let totalDuration = max(viewModel.duration, 1)
         let playbackControlsDisabled = !viewModel.canControlPlayback || frontModalPresented
 
         return VStack(spacing: 4) {
             // Seek bar with trim indicators (absolute time axis)
             HStack(spacing: 8) {
-                Text(formatTime(viewModel.currentTime))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .frame(minWidth: 48, alignment: .trailing)
-
                 TimelineStripView(viewModel: viewModel, disabled: playbackControlsDisabled)
 
-                Text(formatTime(totalDuration))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .frame(minWidth: 48, alignment: .leading)
             }
 
             HStack(spacing: 8) {
+                if editingSeekTime {
+                    TextField("H:MM:SS", text: $seekText)
+                        .frame(width: 84).focused($seekTextFocused)
+                        .onAppear { seekTextFocused = true }
+                        .onChange(of: seekTextFocused) { _, focused in if !focused { editingSeekTime = false } }
+                        .onSubmit {
+                            if let time = TrimDurationFormatter.parse(seekText), time.isFinite { viewModel.seek(to: time) }
+                            seekTextFocused = false
+                            editingSeekTime = false
+                        }
+                } else {
+                    Button(TrimDurationFormatter.string(from: viewModel.currentTime)) {
+                        seekText = TrimDurationFormatter.string(from: viewModel.currentTime)
+                        editingSeekTime = true
+                    }.font(.caption.monospacedDigit()).help("時刻を入力して移動")
+                }
+                Button("ここから抜く") { viewModel.markCutStart() }.disabled(playbackControlsDisabled)
+                Button("ここまで抜く") { viewModel.markCutEnd(undoManager: undoManager) }
+                    .disabled(playbackControlsDisabled || viewModel.pendingCutStart == nil)
+                if viewModel.pendingCutStart != nil {
+                    Button("取消") { viewModel.pendingCutStart = nil }
+                }
                 // Trim start
                 Button { viewModel.seekToTrimStart() } label: {
                     Image(systemName: "backward.end.fill")
@@ -437,17 +458,17 @@ struct PreviewView: View {
                 .help("トリム先頭に戻る")
                 .accessibilityLabel("トリム先頭に移動")
 
-                // Skip back 5s
+                // Skip back one second
                 Button { viewModel.skipBackward() } label: {
-                    Image(systemName: "gobackward.5")
+                    Image(systemName: "backward.frame")
                         .imageScale(.small)
                 }
                 .buttonStyle(.borderless)
                 .frame(minWidth: 28, minHeight: 28)
                 .contentShape(Rectangle())
                 .disabled(playbackControlsDisabled)
-                .help("5秒戻る")
-                .accessibilityLabel("5秒戻る")
+                .help("1秒戻る（← / Shift+←で10秒）")
+                .accessibilityLabel("1秒戻る")
 
                 // Play/Pause
                 Button(action: viewModel.togglePlayback) {
@@ -463,17 +484,17 @@ struct PreviewView: View {
                 .accessibilityLabel(viewModel.isPlaying ? "一時停止" : "再生")
                 .accessibilityValue(viewModel.isPlaying ? "再生中" : "停止中")
 
-                // Skip forward 5s
+                // Skip forward one second
                 Button { viewModel.skipForward() } label: {
-                    Image(systemName: "goforward.5")
+                    Image(systemName: "forward.frame")
                         .imageScale(.small)
                 }
                 .buttonStyle(.borderless)
                 .frame(minWidth: 28, minHeight: 28)
                 .contentShape(Rectangle())
                 .disabled(playbackControlsDisabled)
-                .help("5秒進む")
-                .accessibilityLabel("5秒進む")
+                .help("1秒進む（→ / Shift+→で10秒）")
+                .accessibilityLabel("1秒進む")
 
                 Picker("再生速度", selection: playbackRateBinding) {
                     ForEach(viewModel.playbackRateOptions, id: \.self) { rate in

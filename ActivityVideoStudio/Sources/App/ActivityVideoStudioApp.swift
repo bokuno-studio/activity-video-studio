@@ -214,10 +214,12 @@ struct PreviewCommandContext {
     var saveProject: () -> Void
     var exportVideo: () -> Void
     var seekToTrimStart: () -> Void
-    var skipBackward5: () -> Void
-    var skipForward5: () -> Void
+    var skipBackward1: () -> Void
+    var skipForward1: () -> Void
     var skipBackward10: () -> Void
     var skipForward10: () -> Void
+    var stepBackward: () -> Void
+    var stepForward: () -> Void
     var togglePlayback: () -> Void
     var cyclePlaybackRate: () -> Void
     var addChapterMarker: () -> Void
@@ -286,13 +288,13 @@ struct ActivityVideoStudioCommands: Commands {
 
             Divider()
 
-            Button("5秒戻る") {
-                context?.skipBackward5()
+            Button("1秒戻る") {
+                context?.skipBackward1()
             }
             .disabled(playbackCommandsDisabled)
 
-            Button("5秒進む") {
-                context?.skipForward5()
+            Button("1秒進む") {
+                context?.skipForward1()
             }
             .disabled(playbackCommandsDisabled)
 
@@ -310,10 +312,17 @@ struct ActivityVideoStudioCommands: Commands {
 
             Divider()
 
+            Button("1コマ戻る") { context?.stepBackward() }
+                .keyboardShortcut(",", modifiers: [])
+                .disabled(playbackCommandsDisabled)
+            Button("1コマ進む") { context?.stepForward() }
+                .keyboardShortcut(".", modifiers: [])
+                .disabled(playbackCommandsDisabled)
+
             Button("再生速度を切り替え") {
                 context?.cyclePlaybackRate()
             }
-            .keyboardShortcut(",", modifiers: [])
+            .keyboardShortcut(",", modifiers: [.shift])
             .disabled(playbackCommandsDisabled)
 
             Button("チャプターマーカーを追加") {
@@ -375,6 +384,7 @@ enum HeadlessExporter {
                 exit(0)
             } catch {
                 logLine("[Headless] FAILED: \(error.localizedDescription)")
+                if let reason = (error as? LocalizedError)?.failureReason { logLine(reason) }
                 exit(1)
             }
         }
@@ -414,6 +424,8 @@ enum HeadlessExporter {
     ]
 
     private static let valueFlags: Set<String> = [
+        "--project",
+        "--bitrate",
         "--fit",
         "--video",
         "--export-to",
@@ -559,9 +571,17 @@ enum HeadlessExporter {
         warnUnknownFlags(in: args)
         let textPosition = try textOverlayPosition(from: value("--text-pos", in: args))
 
-        let fitPaths = try values("--fit", in: args)
+        let project = try value("--project", in: args).map {
+            try JSONDecoder().decode(ProjectDocument.self, from: Data(contentsOf: URL(fileURLWithPath: $0)))
+        }
+        let references = (project?.fitFiles ?? project?.fitFile.map { [$0] } ?? []) + (project?.videoFiles ?? [])
+        let scopedURLs = references.map { $0.resolve().url }.filter { $0.startAccessingSecurityScopedResource() }
+        defer { scopedURLs.forEach { $0.stopAccessingSecurityScopedResource() } }
+        let explicitFits = try values("--fit", in: args)
+        let fitPaths = explicitFits.isEmpty ? (project?.fitFiles ?? project?.fitFile.map { [$0] } ?? []).map { $0.resolve().url.path } : explicitFits
         guard !fitPaths.isEmpty else { throw Err.missing("--fit") }
-        let videoPaths = try values("--video", in: args)
+        let explicitVideos = try values("--video", in: args)
+        let videoPaths = explicitVideos.isEmpty ? (project?.videoFiles ?? []).map { $0.resolve().url.path } : explicitVideos
         guard !videoPaths.isEmpty else { throw Err.missing("--video") }
         guard let outPath = try value("--export-to", in: args) else { throw Err.missing("--export-to") }
 
@@ -577,11 +597,13 @@ enum HeadlessExporter {
         let reader = VideoMetadataReader()
         var metas: [VideoMetadata] = []
         for p in videoPaths { metas.append(try await reader.read(url: URL(fileURLWithPath: p))) }
-        metas.sort { a, b in
-            let da = a.creationDate ?? .distantPast
-            let db = b.creationDate ?? .distantPast
-            if da != db { return da < db }
-            return a.url.lastPathComponent < b.url.lastPathComponent
+        if project == nil || !explicitVideos.isEmpty {
+            metas.sort { a, b in
+                let da = a.creationDate ?? .distantPast
+                let db = b.creationDate ?? .distantPast
+                if da != db { return da < db }
+                return a.url.lastPathComponent < b.url.lastPathComponent
+            }
         }
         let videoURLs = metas.map { $0.url }
         logLine("[Headless] videos: \(videoURLs.map { $0.lastPathComponent }.joined(separator: ", "))")
@@ -594,7 +616,7 @@ enum HeadlessExporter {
         }
 
         // Sync offset (clock-skew correction)
-        var syncOffset: Double = 0
+        var syncOffset: Double = project?.syncOffset ?? 0
         let offset = try optionalDouble("--offset", in: args)
         if args.contains("--align-fit-start") {
             if let cd = metas.first?.creationDate { syncOffset = fitStart.timeIntervalSince(cd) }
@@ -637,7 +659,12 @@ enum HeadlessExporter {
         // Trim: uniform --trim-start/--trim-end + per-segment --trim-start-N/--trim-end-N
         let trimStart = try doubleValue("--trim-start", in: args, default: 0)
         let trimEnd = try doubleValue("--trim-end", in: args, default: 0)
-        var trims = metas.map { _ in TrimSettings(startTrim: trimStart, endTrim: trimEnd) }
+        var trims = metas.indices.map { index -> TrimSettings in
+            var trim = project?.trimSettings.indices.contains(index) == true ? project!.trimSettings[index] : TrimSettings()
+            if args.contains("--trim-start") { trim.startTrim = trimStart }
+            if args.contains("--trim-end") { trim.endTrim = trimEnd }
+            return trim
+        }
         let perSegmentStart = try segmentTrimValues(prefix: "--trim-start-", in: args)
         let perSegmentEnd = try segmentTrimValues(prefix: "--trim-end-", in: args)
         for (i, v) in perSegmentStart {
@@ -659,6 +686,7 @@ enum HeadlessExporter {
         let w = try intValue("--width", in: args, default: 1920)
         let h = try intValue("--height", in: args, default: 1080)
         let overlaySettings = OverlaySettings()
+        project?.overlaySettings.apply(to: overlaySettings)
         if let presetValue = try value("--overlay-preset", in: args) {
             guard let preset = OverlayPreset(rawValue: presetValue) else {
                 let allowed = OverlayPreset.allCases.map(\.rawValue).joined(separator: ", ")
@@ -668,6 +696,7 @@ enum HeadlessExporter {
             logLine("[Headless] overlayPreset: \(preset.rawValue)")
         }
         let renderer = OverlayRenderer(videoSize: CGSize(width: w, height: h), settings: overlaySettings)
+        renderer.textOverlays = project?.textOverlays ?? []
         renderer.allDataPoints = pts
         renderer.buildElevationGainCache()
         renderer.trackSegments = FITMerger.trackSegments(from: pts)
@@ -683,6 +712,7 @@ enum HeadlessExporter {
         var config = VideoExporter.ExportConfig(outputURL: URL(fileURLWithPath: outPath))
         config.width = w
         config.height = h
+        config.bitRate = try intValue("--bitrate", in: args, default: config.bitRate)
         try? FileManager.default.removeItem(atPath: outPath)
 
         let progress = ProgressThrottle()
@@ -690,27 +720,16 @@ enum HeadlessExporter {
             progress.emit(fraction)
         }
         let exporter = VideoExporter()
-        if videoURLs.count > 1 {
-            try await exporter.exportConcatenated(
-                videoURLs: videoURLs,
-                trimSettings: trims,
-                timeSync: timeSync,
-                overlayRenderer: renderer,
-                config: config,
-                onStatus: { logLine("[Headless] \($0)") },
-                progress: cb
-            )
-        } else {
-            try await exporter.exportSingleVideo(
-                videoURL: videoURLs[0],
-                timeSync: timeSync,
-                segmentIndex: 0,
-                trimSettings: trims[0],
-                overlayRenderer: renderer,
-                config: config,
-                progress: cb
-            )
+        let timeline = EditedTimeline(durations: metas.map(\.duration), trims: trims, cuts: project?.cutRanges ?? [])
+        logLine("[Headless] retained ranges: \(timeline.segments.count), output seconds: \(timeline.duration)")
+        for marker in project?.chapterMarkers ?? [] {
+            logLine("[Headless] chapter: \(timeline.outputTime(forSource: marker.time)) \(marker.label)")
         }
+        try await exporter.exportConcatenated(
+            videoURLs: videoURLs, trimSettings: trims, cutRanges: project?.cutRanges ?? [],
+            timeSync: timeSync, overlayRenderer: renderer, config: config,
+            onStatus: { logLine("[Headless] \($0)") }, progress: cb
+        )
         logLine("[Headless] wrote \(outPath)")
     }
 

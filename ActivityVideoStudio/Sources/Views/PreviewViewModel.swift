@@ -64,6 +64,8 @@ final class PreviewViewModel: ObservableObject {
     @Published var projectWarningMessage: String?
     @Published var textOverlays: [TextOverlay] = []
     @Published var trimSettings: [TrimSettings] = []
+    @Published private(set) var cutRanges: [CutRange] = []
+    @Published var pendingCutStart: TimeInterval?
     @Published var playbackRate: Float = 1.0
     @Published var chapterMarkers: [ChapterMarker] = []
     @Published var youtubeDescription: String = ""
@@ -159,6 +161,7 @@ final class PreviewViewModel: ObservableObject {
     private(set) var videoURLs: [URL] = []
     private(set) var videoMetadatas: [VideoMetadata] = []
     private var didInitializeYouTubeDescription = false
+    private var lastGeneratedYouTubeDescription: String?
 
     /// Durations of individual video segments, for mapping playback time to segment.
     private var segmentDurations: [TimeInterval] = []
@@ -534,7 +537,8 @@ final class PreviewViewModel: ObservableObject {
                 trimSettings: trimSettings,
                 overlaySettings: OverlaySettingsSnapshot(settings: overlaySettings),
                 textOverlays: textOverlays,
-                chapterMarkers: chapterMarkers
+                chapterMarkers: chapterMarkers,
+                cutRanges: cutRanges
             )
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -636,6 +640,7 @@ final class PreviewViewModel: ObservableObject {
         setupTimeSync()
         warnings.append(contentsOf: missingCreationDateWarnings())
 
+        cutRanges = document.cutRanges ?? []
         textOverlays = document.textOverlays
         chapterMarkers = document.chapterMarkers.sorted { $0.time < $1.time }
 
@@ -679,9 +684,12 @@ final class PreviewViewModel: ObservableObject {
         videoURLs = []
         videoMetadatas = []
         trimSettings = []
+        cutRanges = []
+        pendingCutStart = nil
         textOverlays = []
         chapterMarkers = []
         youtubeDescription = ""
+        lastGeneratedYouTubeDescription = nil
         invalidateGPSAlignment()
         syncOffset = 0
         timeSync = nil
@@ -1096,7 +1104,27 @@ final class PreviewViewModel: ObservableObject {
         return nil
     }
 
+    private func remapCutRanges(from oldSegments: [TimelineSegmentSnapshot]) {
+        guard !cutRanges.isEmpty else { return }
+        let newSegments = makeTimelineSnapshot()
+        var remapped: [CutRange] = []
+        for cut in cutRanges {
+            var usedID = false
+            for old in oldSegments {
+                let start = max(cut.start, old.start), end = min(cut.end, old.end)
+                guard end > start, let new = newSegments.first(where: { $0.identity == old.identity }) else { continue }
+                remapped.append(CutRange(id: usedID ? UUID() : cut.id,
+                                        start: new.start + start - old.start,
+                                        end: new.start + min(end - old.start, new.duration)))
+                usedID = true
+            }
+        }
+        cutRanges = EditedTimeline(durations: segmentDurations, trims: trimSettings, cuts: remapped).cuts
+        pendingCutStart = nil
+    }
+
     private func remapChapterMarkers(from oldSegments: [TimelineSegmentSnapshot]) {
+        remapCutRanges(from: oldSegments)
         guard !chapterMarkers.isEmpty, !oldSegments.isEmpty else { return }
 
         let newSegments = makeTimelineSnapshot()
@@ -1169,6 +1197,7 @@ final class PreviewViewModel: ObservableObject {
 
         let markerTimelineBeforeRemoval = makeTimelineSnapshot()
         let chapterMarkersBeforeRemoval = chapterMarkers
+        let cutsBeforeRemoval = cutRanges
         let removedURL = videoURLs.remove(at: index)
         let removedMetadata = videoMetadatas.remove(at: index)
         let removedTrim = trimSettings.remove(at: index)
@@ -1179,7 +1208,8 @@ final class PreviewViewModel: ObservableObject {
                     metadata: removedMetadata,
                     trim: removedTrim,
                     at: index,
-                    restoringChapterMarkers: chapterMarkersBeforeRemoval
+                    restoringChapterMarkers: chapterMarkersBeforeRemoval,
+                    restoringCutRanges: cutsBeforeRemoval
                 )
             }
         }
@@ -1212,7 +1242,8 @@ final class PreviewViewModel: ObservableObject {
         metadata: VideoMetadata,
         trim: TrimSettings,
         at index: Int,
-        restoringChapterMarkers restoredChapterMarkers: [ChapterMarker]? = nil
+        restoringChapterMarkers restoredChapterMarkers: [ChapterMarker]? = nil,
+        restoringCutRanges restoredCutRanges: [CutRange]? = nil
     ) {
         cancelPendingSeekTasks()
         let markerTimelineBeforeInsertion = makeTimelineSnapshot()
@@ -1223,6 +1254,7 @@ final class PreviewViewModel: ObservableObject {
         segmentDurations = videoMetadatas.map { $0.duration }
         duration = segmentDurations.reduce(0, +)
         videoLoaded = true
+        if let restoredCutRanges { cutRanges = restoredCutRanges }
         if let restoredChapterMarkers {
             chapterMarkers = restoredChapterMarkers.sorted { $0.time < $1.time }
             clearChapterMarkerTimelineWarning()
@@ -1413,7 +1445,10 @@ final class PreviewViewModel: ObservableObject {
             return
         }
 
-        startPlayback()
+        let target = editedTimeline.nextPlayableTime(at: currentTime) ?? trimmedTimelineStart()
+        if target != currentTime {
+            performSeek(to: target, tolerance: .zero, finishSeeking: true, resumePlaybackAfterSeek: true)
+        } else { startPlayback() }
     }
 
     private func startPlayback() {
@@ -1474,6 +1509,8 @@ final class PreviewViewModel: ObservableObject {
         performSeek(to: time, tolerance: .zero, finishSeeking: true)
     }
 
+    private var pendingTrimPreviewTarget: TimeInterval?
+
     func previewTrimSeek(to time: TimeInterval) {
         guard canControlPlayback, player.currentItem != nil else { return }
         cancelScrollSeekTasks()
@@ -1482,27 +1519,19 @@ final class PreviewViewModel: ObservableObject {
         currentTime = target
         isSeeking = true
 
-        // Preview seeks use a loose tolerance so the player can settle on a nearby
-        // keyframe instead of decoding to an exact frame. On a multi-hour
-        // composition an exact (.zero) seek costs seconds of decode, so the exact
-        // frame is deferred to commitTrimSeek (drag release / field commit). This
-        // is what kept the trim slider feeling heavy on long videos.
-        trimPreviewSeekTask?.cancel()
+        // Throttle rather than debounce: a continuous drag must still display frames.
+        // The old 60 ms debounce never fired when input arrived every 20 ms.
+        // Keep the existing 0.5 s tolerance; exact decoding is reserved for release.
+        updateOverlay()
+        pendingTrimPreviewTarget = target
+        guard trimPreviewSeekTask == nil else { return }
         trimPreviewSeekTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 60_000_000)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                // finishSeeking: true clears isSeeking once the preview lands. The
-                // previous version left it false, so a trim drag could leave
-                // isSeeking stuck true and freeze the overlay during playback
-                // (the periodic time observer skips updates while seeking).
-                self?.performSeek(
-                    to: target,
-                    tolerance: CMTime(seconds: 0.5, preferredTimescale: 600),
-                    finishSeeking: true
-                )
-                self?.trimPreviewSeekTask = nil
-            }
+            try? await Task.sleep(nanoseconds: 33_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.trimPreviewSeekTask = nil
+            guard let latest = self.pendingTrimPreviewTarget else { return }
+            self.pendingTrimPreviewTarget = nil
+            self.performSeek(to: latest, tolerance: CMTime(seconds: 0.5, preferredTimescale: 600), finishSeeking: true)
         }
     }
 
@@ -1572,6 +1601,7 @@ final class PreviewViewModel: ObservableObject {
     }
 
     private func cancelPendingSeekTasks() {
+        pendingTrimPreviewTarget = nil
         trimPreviewSeekTask?.cancel()
         trimPreviewSeekTask = nil
         cancelScrollSeekTasks()
@@ -1587,11 +1617,11 @@ final class PreviewViewModel: ObservableObject {
         pendingScrollSeekTarget = nil
     }
 
-    func skipForward(_ seconds: TimeInterval = 5) {
+    func skipForward(_ seconds: TimeInterval = 1) {
         seekBy(seconds)
     }
 
-    func skipBackward(_ seconds: TimeInterval = 5) {
+    func skipBackward(_ seconds: TimeInterval = 1) {
         seekBy(-seconds)
     }
 
@@ -1850,6 +1880,7 @@ final class PreviewViewModel: ObservableObject {
             summary: summary,
             chapters: chapters
         )
+        lastGeneratedYouTubeDescription = youtubeDescription
     }
 
     // MARK: - Chapter markers
@@ -1894,6 +1925,7 @@ final class PreviewViewModel: ObservableObject {
         let vm = ExportViewModel()
         vm.videoURLs = videoURLs
         vm.trimSettings = trimSettings
+        vm.cutRanges = cutRanges
         vm.nativeVideoWidth = videoNativeWidth
         vm.resetOutputFileName()
         vm.timeSync = timeSync
@@ -1991,6 +2023,7 @@ final class PreviewViewModel: ObservableObject {
         let overlayEditPublishers: [AnyPublisher<Void, Never>] = [textOverlayEdits, overlaySettingEdits]
         let editedPublishers: [AnyPublisher<Void, Never>] = [
             $syncOffset.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            $cutRanges.dropFirst().map { _ in () }.eraseToAnyPublisher(),
             $trimSettings.dropFirst().map { _ in () }.eraseToAnyPublisher(),
             textOverlayEdits,
             $chapterMarkers.dropFirst().map { _ in () }.eraseToAnyPublisher(),
@@ -2002,6 +2035,25 @@ final class PreviewViewModel: ObservableObject {
                 self?.markProjectEdited()
             }
             .store(in: &projectEditedCancellables)
+
+        Publishers.MergeMany([
+            $cutRanges.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            $trimSettings.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            $chapterMarkers.dropFirst().map { _ in () }.eraseToAnyPublisher()
+        ])
+        .debounce(for: .milliseconds(50), scheduler: RunLoop.main)
+        .sink { [weak self] in
+            guard let self else { return }
+            self.updateOverlay()
+            if self.didInitializeYouTubeDescription {
+                if self.youtubeDescription == self.lastGeneratedYouTubeDescription {
+                    self.regenerateYouTubeDescription()
+                } else {
+                    self.statusMessage = "時刻が変わりました。編集済みのYouTube説明は再生成して確認してください"
+                }
+            }
+        }
+        .store(in: &projectEditedCancellables)
 
         Publishers.MergeMany(overlayEditPublishers)
             .debounce(for: .milliseconds(16), scheduler: RunLoop.main)
@@ -2053,7 +2105,19 @@ final class PreviewViewModel: ObservableObject {
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             Task { @MainActor in
                 guard let self = self, !self.isSeeking else { return }
-                self.currentTime = CMTimeGetSeconds(time)
+                let sourceTime = CMTimeGetSeconds(time)
+                if self.isPlaying {
+                    guard let next = self.editedTimeline.nextPlayableTime(at: sourceTime) else {
+                        self.pausePlayback()
+                        self.seekToTrimStart()
+                        return
+                    }
+                    if next > sourceTime {
+                        self.performSeek(to: next, tolerance: .zero, finishSeeking: true, resumePlaybackAfterSeek: true)
+                        return
+                    }
+                }
+                self.currentTime = sourceTime
                 self.updateOverlay()
             }
         }
@@ -2173,231 +2237,46 @@ final class PreviewViewModel: ObservableObject {
         return ranges
     }
 
-    /// Total duration after trimming.
-    func trimmedTotalDuration() -> TimeInterval {
-        zip(segmentDurations, trimSettings).reduce(0) { sum, pair in
-            sum + pair.1.trimmedDuration(original: pair.0)
+    var editedTimeline: EditedTimeline {
+        EditedTimeline(durations: segmentDurations, trims: trimSettings, cuts: cutRanges)
+    }
+
+    func trimmedTotalDuration() -> TimeInterval { editedTimeline.duration }
+    func trimmedPlaybackTime() -> TimeInterval { trimmedTime(for: currentTime) }
+    func absoluteTime(forTrimmed time: TimeInterval) -> TimeInterval { editedTimeline.sourceTime(forOutput: time) }
+    func trimmedTime(for time: TimeInterval) -> TimeInterval { editedTimeline.outputTime(forSource: time) }
+
+    func markCutStart() { pendingCutStart = currentTime }
+
+    func markCutEnd(undoManager: UndoManager?) {
+        guard let start = pendingCutStart, currentTime - start >= 0.5 else {
+            statusMessage = "開始位置より0.5秒以上後を指定してください"
+            return
         }
+        setCutRanges(cutRanges + [CutRange(start: start, end: currentTime)], undoManager: undoManager)
+        pendingCutStart = nil
     }
 
-    /// Convert current playback time to trimmed time (time after trim start).
-    func trimmedPlaybackTime() -> TimeInterval {
-        trimmedTime(for: currentTime)
-    }
-
-    /// Convert a trimmed/exported timeline position back to the absolute combined timeline.
-    func absoluteTime(forTrimmed trimmedTime: TimeInterval) -> TimeInterval {
-        guard !segmentDurations.isEmpty else { return max(0, trimmedTime) }
-
-        let clampedTrimmedTime = min(max(trimmedTime, 0), trimmedTotalDuration())
-        var absoluteCursor: TimeInterval = 0
-        var trimmedCursor: TimeInterval = 0
-
-        for (index, duration) in segmentDurations.enumerated() {
-            let trim = index < trimSettings.count ? trimSettings[index] : TrimSettings()
-            let trimmedDuration = trim.trimmedDuration(original: duration)
-            let segmentAbsoluteStart = absoluteCursor
-
-            if clampedTrimmedTime <= trimmedCursor + trimmedDuration || index == segmentDurations.count - 1 {
-                let localTrimmedTime = min(max(clampedTrimmedTime - trimmedCursor, 0), trimmedDuration)
-                return segmentAbsoluteStart + trim.startTrim + localTrimmedTime
-            }
-
-            trimmedCursor += trimmedDuration
-            absoluteCursor += duration
+    func setCutRanges(_ ranges: [CutRange], undoManager: UndoManager?) {
+        let old = cutRanges
+        let normalized = EditedTimeline(durations: segmentDurations, trims: trimSettings, cuts: ranges)
+        guard normalized.duration >= 0.5 else {
+            statusMessage = "出力には0.5秒以上の映像が必要です"
+            return
         }
-
-        return absoluteCursor
-    }
-
-    /// Convert an absolute combined-timeline position to the trimmed/exported timeline.
-    func trimmedTime(for absoluteTime: TimeInterval) -> TimeInterval {
-        guard !segmentDurations.isEmpty else { return max(0, absoluteTime) }
-
-        var absoluteCursor: TimeInterval = 0
-        var trimmedCursor: TimeInterval = 0
-
-        for (index, duration) in segmentDurations.enumerated() {
-            let trim = index < trimSettings.count ? trimSettings[index] : TrimSettings()
-            let segmentStart = absoluteCursor
-            let segmentEnd = segmentStart + duration
-
-            if absoluteTime <= segmentEnd || index == segmentDurations.count - 1 {
-                let clampedLocalTime = min(max(absoluteTime - segmentStart, 0), duration)
-                return trimmedCursor + min(max(clampedLocalTime - trim.startTrim, 0), trim.trimmedDuration(original: duration))
-            }
-
-            trimmedCursor += trim.trimmedDuration(original: duration)
-            absoluteCursor = segmentEnd
+        guard old != normalized.cuts else { return }
+        undoManager?.registerUndo(withTarget: self) { target in
+            target.setCutRanges(old, undoManager: undoManager)
         }
-
-        return trimmedCursor
-    }
-}
-
-private struct ProjectDocument: Codable {
-    static let currentVersion = 3
-
-    var version: Int
-    var fitFile: ProjectFileReference?
-    var fitFiles: [ProjectFileReference]?
-    var videoFiles: [ProjectFileReference]
-    var syncOffset: Double
-    var trimSettings: [TrimSettings]
-    var overlaySettings: OverlaySettingsSnapshot
-    var textOverlays: [TextOverlay]
-    var chapterMarkers: [ChapterMarker]
-}
-
-private struct ProjectFileReference: Codable {
-    var path: String
-    var bookmarkData: String?
-
-    init(url: URL) {
-        var warnings: [String] = []
-        self.init(url: url, warnings: &warnings)
+        undoManager?.setActionName("抜く区間の編集")
+        cutRanges = normalized.cuts
+        refreshOverlayAfterEdit()
     }
 
-    init(url: URL, warnings: inout [String]) {
-        path = url.path
-        do {
-            let data = try Self.makeBookmarkData(for: url)
-            bookmarkData = data.base64EncodedString()
-        } catch {
-            Self.logBookmarkCreationFailure(url: url, error: error)
-            warnings.append("参照情報を保存できません: \(url.lastPathComponent)")
-        }
+    func stepFrame(_ count: Int) {
+        pausePlayback()
+        cancelPendingSeekTasks()
+        player.currentItem?.step(byCount: count)
     }
 
-    private init(path: String, bookmarkData: String?) {
-        self.path = path
-        self.bookmarkData = bookmarkData
-    }
-
-    var displayName: String {
-        URL(fileURLWithPath: path).lastPathComponent
-    }
-
-    func resolve() -> ResolvedProjectFile {
-        if let bookmarkData,
-           let data = Data(base64Encoded: bookmarkData) {
-            var isStale = false
-            if let url = try? URL(
-                resolvingBookmarkData: data,
-                options: [.withSecurityScope],
-                relativeTo: nil,
-                bookmarkDataIsStale: &isStale
-            ) {
-                return ResolvedProjectFile(url: url, isStale: isStale, usesSecurityScope: true)
-            }
-        }
-
-        return ResolvedProjectFile(
-            url: URL(fileURLWithPath: path),
-            isStale: false,
-            usesSecurityScope: false
-        )
-    }
-
-    static func refreshedBookmarkReference(for url: URL, warnings: inout [String]) -> ProjectFileReference? {
-        do {
-            let data = try makeBookmarkData(for: url)
-            return ProjectFileReference(path: url.path, bookmarkData: data.base64EncodedString())
-        } catch {
-            logBookmarkCreationFailure(url: url, error: error)
-            warnings.append("参照情報を更新できません: \(url.lastPathComponent)")
-            return nil
-        }
-    }
-
-    private static func makeBookmarkData(for url: URL) throws -> Data {
-        try url.bookmarkData(
-            options: [.withSecurityScope],
-            includingResourceValuesForKeys: nil,
-            relativeTo: nil
-        )
-    }
-
-    private static func logBookmarkCreationFailure(url: URL, error: Error) {
-        NSLog(
-            "ActivityVideoStudio: failed to create security-scoped bookmark for %@: %@",
-            url.path,
-            error.localizedDescription
-        )
-    }
-}
-
-private struct ResolvedProjectFile {
-    var url: URL
-    var isStale: Bool
-    var usesSecurityScope: Bool
-}
-
-private struct OverlaySettingsSnapshot: Codable {
-    var overlayPreset: OverlayPreset?
-    var selectedThemeID: String?
-    var userThemes: [OverlayTheme]?
-    var showTime: Bool
-    var showDistance: Bool
-    var showHeartRate: Bool
-    var showPace: Bool
-    var showGrade: Bool
-    var showAltitude: Bool
-    var showCadence: Bool
-    var showElevationGain: Bool
-    var showCoreTemp: Bool
-    var showMiniMap: Bool
-    var showElevationProfile: Bool
-    var overlayOpacity: Double
-    var z1Max: UInt8
-    var z2Max: UInt8
-    var z3Max: UInt8
-    var z4Max: UInt8
-
-    init(settings: OverlaySettings) {
-        overlayPreset = settings.overlayPreset
-        selectedThemeID = settings.selectedThemeID
-        userThemes = settings.userThemes
-        showTime = settings.showTime
-        showDistance = settings.showDistance
-        showHeartRate = settings.showHeartRate
-        showPace = settings.showPace
-        showGrade = settings.showGrade
-        showAltitude = settings.showAltitude
-        showCadence = settings.showCadence
-        showElevationGain = settings.showElevationGain
-        showCoreTemp = settings.showCoreTemp
-        showMiniMap = settings.showMiniMap
-        showElevationProfile = settings.showElevationProfile
-        overlayOpacity = settings.overlayOpacity
-        z1Max = settings.z1Max
-        z2Max = settings.z2Max
-        z3Max = settings.z3Max
-        z4Max = settings.z4Max
-    }
-
-    func apply(to settings: OverlaySettings) {
-        settings.replaceUserThemes(userThemes ?? [])
-        if let selectedThemeID {
-            settings.selectTheme(id: selectedThemeID)
-        } else {
-            settings.overlayPreset = overlayPreset ?? .defaultPreset
-        }
-        settings.showTime = showTime
-        settings.showDistance = showDistance
-        settings.showHeartRate = showHeartRate
-        settings.showPace = showPace
-        settings.showGrade = showGrade
-        settings.showAltitude = showAltitude
-        settings.showCadence = showCadence
-        settings.showElevationGain = showElevationGain
-        settings.showCoreTemp = showCoreTemp
-        settings.showMiniMap = showMiniMap
-        settings.showElevationProfile = showElevationProfile
-        settings.overlayOpacity = overlayOpacity
-        settings.z1Max = z1Max
-        settings.z2Max = z2Max
-        settings.z3Max = z3Max
-        settings.z4Max = z4Max
-    }
 }

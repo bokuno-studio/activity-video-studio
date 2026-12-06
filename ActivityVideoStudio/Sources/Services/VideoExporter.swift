@@ -1527,6 +1527,7 @@ final class VideoExporter: @unchecked Sendable {
     func exportConcatenated(
         videoURLs: [URL],
         trimSettings: [TrimSettings] = [],
+        cutRanges: [CutRange] = [],
         timeSync: TimeSync,
         overlayRenderer: OverlayRenderer,
         config: ExportConfig,
@@ -1535,7 +1536,7 @@ final class VideoExporter: @unchecked Sendable {
     ) async throws {
         guard !videoURLs.isEmpty else { throw ExportError.noVideos }
 
-        if videoURLs.count == 1 {
+        if videoURLs.count == 1 && cutRanges.isEmpty {
             try await exportSingleVideo(
                 videoURL: videoURLs[0], timeSync: timeSync, segmentIndex: 0,
                 trimSettings: trimSettings.first ?? TrimSettings(),
@@ -1550,15 +1551,14 @@ final class VideoExporter: @unchecked Sendable {
         // Phase 1: pre-load durations and source frame cadence.
         var segmentDurations: [Double] = []
         var segmentFrameDurations: [CMTime] = []
-        for (segIdx, url) in videoURLs.enumerated() {
+        for url in videoURLs {
             let asset = AVURLAsset(url: url)
             let dur = CMTimeGetSeconds(try await asset.load(.duration))
             let tracks = try await asset.load(.tracks)
             guard let videoTrack = tracks.first(where: { $0.mediaType == .video }) else {
                 throw ExportError.noVideos
             }
-            let trim = segIdx < trimSettings.count ? trimSettings[segIdx] : TrimSettings()
-            segmentDurations.append(Swift.max(trim.trimmedDuration(original: dur), 0))
+            segmentDurations.append(dur)
             segmentFrameDurations.append(await Self.sourceFrameDuration(
                 for: videoTrack,
                 fallback: TimeInterval(config.frameRate)
@@ -1579,11 +1579,13 @@ final class VideoExporter: @unchecked Sendable {
         var jobs: [TimeRangeExportJob] = []
         var audioRanges: [SourceAudioExportRange] = []
         var runningOutputTime = CMTime.zero
-        for (segIdx, url) in videoURLs.enumerated() {
-            let trim = segIdx < trimSettings.count ? trimSettings[segIdx] : TrimSettings()
+        let timeline = EditedTimeline(durations: segmentDurations, trims: trimSettings, cuts: cutRanges)
+        for segment in timeline.segments {
+            let segIdx = segment.sourceIndex
+            let url = videoURLs[segIdx]
             let ranges = Self.sourceExportRanges(
-                sourceStartTime: trim.startTrim,
-                trimmedDuration: segmentDurations[segIdx],
+                sourceStartTime: segment.sourceStart,
+                trimmedDuration: segment.duration,
                 outputTimeOffset: runningOutputTime,
                 maxChunkCount: chunkBudgetPerSegment,
                 sourceFrameDuration: segmentFrameDurations[segIdx]

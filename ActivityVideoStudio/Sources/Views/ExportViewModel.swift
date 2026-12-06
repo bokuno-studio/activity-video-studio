@@ -78,6 +78,7 @@ final class ExportViewModel: ObservableObject, Identifiable {
 
     var videoURLs: [URL] = []
     var trimSettings: [TrimSettings] = []
+    var cutRanges: [CutRange] = []
     var timeSync: TimeSync?
     var overlayRenderer: OverlayRenderer?
     var onDismiss: (() -> Void)?
@@ -168,6 +169,7 @@ final class ExportViewModel: ObservableObject, Identifiable {
 
         let videoURLs = self.videoURLs
         let trimSettings = self.trimSettings
+        let cutRanges = self.cutRanges
         Task.detached(priority: .userInitiated) { [weak self] in
             var isAccessingDirectory = directoryAccess
             defer {
@@ -178,6 +180,7 @@ final class ExportViewModel: ObservableObject, Identifiable {
                 try await exporter.exportConcatenated(
                     videoURLs: videoURLs,
                     trimSettings: trimSettings,
+                    cutRanges: cutRanges,
                     timeSync: timeSync,
                     overlayRenderer: renderer,
                     config: config,

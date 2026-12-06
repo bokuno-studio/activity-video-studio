@@ -6,6 +6,7 @@ struct TrimView: View {
     @Binding var trimSettings: [TrimSettings]
     let videoNames: [String]
     let videoDurations: [TimeInterval]
+    var cutRanges: [CutRange] = []
     var onPreviewSeek: ((TimeInterval) -> Void)?
     var onCommitSeek: ((TimeInterval) -> Void)?
     /// Reports whether any trim time field is currently being edited, so the
@@ -140,11 +141,7 @@ struct TrimView: View {
     }
 
     private func trimmedTotalDuration() -> TimeInterval {
-        guard !trimSettings.isEmpty else { return totalDuration }
-        return videoDurations.enumerated().reduce(0) { total, item in
-            let trim = item.offset < trimSettings.count ? trimSettings[item.offset] : TrimSettings()
-            return total + trim.trimmedDuration(original: item.element)
-        }
+        EditedTimeline(durations: videoDurations, trims: trimSettings, cuts: cutRanges).duration
     }
 
     private func formatTime(_ seconds: TimeInterval) -> String {
@@ -334,7 +331,7 @@ struct TrimHandle: View {
     }
 }
 
-private final class TrimDurationFormatter: Formatter {
+final class TrimDurationFormatter: Formatter {
     override func string(for obj: Any?) -> String? {
         let seconds: TimeInterval
         if let number = obj as? NSNumber {
@@ -466,5 +463,77 @@ private struct TrimTimeField: View {
         }
         editText = TrimDurationFormatter.string(from: value)
         onCommit()
+    }
+}
+
+/// Numeric cut edits commit as a single undoable operation.
+struct CutRangesView: View {
+    @ObservedObject var viewModel: PreviewViewModel
+    var onEditingChanged: (Bool) -> Void
+    @Environment(\.undoManager) private var undoManager
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("抜く区間").font(.headline)
+            Text("元の動画の時刻で指定します").font(.caption).foregroundStyle(.secondary)
+            ForEach(viewModel.cutRanges) { cut in
+                VStack {
+                    HStack {
+                        cutField(cut, isStart: true)
+                        Text("〜")
+                        cutField(cut, isStart: false)
+                    }
+                    HStack {
+                        Button("この区間へ") { viewModel.seek(to: cut.start) }
+                        Spacer()
+                        Button("削除", role: .destructive) {
+                            viewModel.setCutRanges(viewModel.cutRanges.filter { $0.id != cut.id }, undoManager: undoManager)
+                        }
+                    }
+                }.padding(8).background(.quaternary.opacity(0.4)).cornerRadius(6)
+            }
+            Text("出力: " + TrimDurationFormatter.string(from: viewModel.trimmedTotalDuration()))
+                .font(.caption.monospacedDigit())
+        }.padding()
+        .onDisappear { onEditingChanged(false) }
+    }
+
+    private func cutField(_ cut: CutRange, isStart: Bool) -> some View {
+        CutTimeField(value: isStart ? cut.start : cut.end, onEditingChanged: onEditingChanged) { time in
+            var ranges = viewModel.cutRanges
+            guard let index = ranges.firstIndex(where: { $0.id == cut.id }) else { return false }
+            if isStart { ranges[index].start = time } else { ranges[index].end = time }
+            guard ranges[index].end - ranges[index].start >= 0.5 else { return false }
+            let timeline = EditedTimeline(durations: viewModel.videoMetadatas.map(\.duration), trims: viewModel.trimSettings, cuts: ranges)
+            guard timeline.duration >= 0.5 else { return false }
+            viewModel.setCutRanges(ranges, undoManager: undoManager)
+            return true
+        }
+        .accessibilityLabel(isStart ? "抜く区間の開始" : "抜く区間の終了")
+    }
+}
+
+private struct CutTimeField: View {
+    let value: TimeInterval
+    let onEditingChanged: (Bool) -> Void
+    let commit: (TimeInterval) -> Bool
+    @State private var text = ""
+    @FocusState private var editing: Bool
+    var body: some View {
+        TextField("M:SS", text: $text)
+            .textFieldStyle(.roundedBorder).font(.caption.monospacedDigit())
+            .focused($editing)
+            .onAppear { text = TrimDurationFormatter.string(from: value) }
+            .onChange(of: value) { _, time in if !editing { text = TrimDurationFormatter.string(from: time) } }
+            .onSubmit { apply() }
+            .onChange(of: editing) { _, active in
+                onEditingChanged(active)
+                if !active { apply() }
+            }
+    }
+    private func apply() {
+        if let time = TrimDurationFormatter.parse(text), time.isFinite, commit(time) {
+            text = TrimDurationFormatter.string(from: time)
+        } else { text = TrimDurationFormatter.string(from: value) }
     }
 }
