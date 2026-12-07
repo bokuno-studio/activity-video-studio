@@ -18,11 +18,11 @@ struct SyncPanelView: View {
                 statusCard
                 Text("合わせ方").font(.headline)
                 VStack(alignment: .leading, spacing: 12) {
-                    method("撮影時刻で合わせ直す", explanation: "iPhone など、ふつうはこれで合います") {
+                    method("撮影時刻で合わせ直す", explanation: "スマホで撮った動画など、ふつうはこれで合います") {
                         viewModel.resetToCaptureTimeSync()
                     }
                     method(viewModel.isAligningGPS ? "GPSを確認中…" : "カメラのGPSで合わせる",
-                           explanation: "GoPro の動画で使えます") {
+                           explanation: "GPS を記録するアクションカメラの動画で使えます") {
                         Task { await viewModel.alignCameraGPS() }
                     }
                     .disabled(viewModel.isAligningGPS)
