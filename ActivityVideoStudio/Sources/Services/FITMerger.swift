@@ -116,16 +116,32 @@ struct FITMerger {
         }
     }
 
-    /// Cumulative gain derived only from adjacent, recorded samples.
+    /// Count rises of at least 3 m from the last accepted altitude or a subsequent low.
+    /// After counting a rise, wait for another 3 m; do not flush a smaller remainder.
+    /// Missing altitudes and recording gaps reset the baseline, but preserve the total.
     static func cumulativeElevationGains(in dataPoints: [FITDataPoint]) -> [Double] {
         var gains: [Double] = []
         gains.reserveCapacity(dataPoints.count)
         var gain = 0.0
         var previous: FITDataPoint?
+        var baseline: Double?
         for point in dataPoints {
-            if let previous, point.timestamp.timeIntervalSince(previous.timestamp) <= gapThreshold,
-               let oldAltitude = previous.altitude, let altitude = point.altitude, altitude > oldAltitude {
-                gain += altitude - oldAltitude
+            if let previous, point.timestamp.timeIntervalSince(previous.timestamp) > gapThreshold {
+                baseline = nil
+            }
+            if let altitude = point.altitude {
+                if let low = baseline {
+                    if altitude < low {
+                        baseline = altitude
+                    } else if altitude - low >= 3 {
+                        gain += altitude - low
+                        baseline = altitude
+                    }
+                } else {
+                    baseline = altitude
+                }
+            } else {
+                baseline = nil
             }
             gains.append(gain)
             previous = point

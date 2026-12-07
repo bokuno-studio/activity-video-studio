@@ -183,8 +183,64 @@ final class FITMergerTests: XCTestCase {
     func testElevationGainAndGradeExcludeAscendingGapBoundary() {
         let points = (0...10).map { index in point(TimeInterval(index), Double(index) * 10, altitude: Double(index)) } +
             [point(30, 110, altitude: 200)]
-        XCTAssertEqual(FITMerger.cumulativeElevationGains(in: points).last, 10)
+        // The last 1 m before the gap never reaches the 3 m threshold.
+        XCTAssertEqual(FITMerger.cumulativeElevationGains(in: points).last, 9)
         XCTAssertNil(points.last?.resolvedGrade(fallbackDataPoints: points))
+    }
+
+    func testElevationGainIgnoresTwoMetreOscillations() {
+        let altitudes: [Double] = [0, 2, 0, 2, 0, -2, 0, -2, 0]
+        let points = altitudes.enumerated().map { point(Double($0.offset), Double($0.offset), altitude: $0.element) }
+        XCTAssertEqual(FITMerger.cumulativeElevationGains(in: points), Array(repeating: 0, count: points.count))
+    }
+
+    func testElevationGainCountsEntireFiveMetreSteps() {
+        let points = [0.0, 5, 10, 15].enumerated().map { point(Double($0.offset), 0, altitude: $0.element) }
+        XCTAssertEqual(FITMerger.cumulativeElevationGains(in: points), [0, 5, 10, 15])
+    }
+
+    func testElevationGainWaitsForAnotherThreeMetresAfterEachRise() {
+        let points = [0.0, 2.9, 3, 4, 5, 6, 4, 7].enumerated().map { point(Double($0.offset), 0, altitude: $0.element) }
+        XCTAssertEqual(FITMerger.cumulativeElevationGains(in: points), [0, 0, 3, 3, 3, 6, 6, 9])
+    }
+
+    func testElevationGainResetsBaselineAtRecordingGaps() {
+        for gap in [5.0, 6, 20, 60, 61] {
+            let points = [point(0, 0, altitude: 0), point(1, 0, altitude: 3),
+                          point(2, 0, altitude: 5), point(2 + gap, 0, altitude: 100),
+                          point(3 + gap, 0, altitude: 102), point(4 + gap, 0, altitude: 103)]
+            XCTAssertEqual(FITMerger.cumulativeElevationGains(in: points),
+                           gap == 5 ? [0, 3, 3, 100, 100, 103] : [0, 3, 3, 3, 3, 6], "gap=\(gap)")
+        }
+    }
+
+    func testElevationGainHandlesMissingAndEmptySamples() {
+        XCTAssertEqual(FITMerger.cumulativeElevationGains(in: []), [])
+        XCTAssertEqual(FITMerger.cumulativeElevationGains(in: [point(0, 0, altitude: 100)]), [0])
+        let points = [point(0, 0), point(1, 0, altitude: 0), point(2, 0, altitude: 3),
+                      point(3, 0), point(4, 0, altitude: 100), point(5, 0, altitude: 103)]
+        XCTAssertEqual(FITMerger.cumulativeElevationGains(in: points), [0, 0, 3, 3, 3, 6])
+    }
+
+    /// Supply the Hitachi recording locally; personal FIT data is never committed.
+    func testRealHitachiElevationGainWhenProvided() throws {
+        guard let path = ProcessInfo.processInfo.environment["AVS_REAL_FIT"] else {
+            throw XCTSkip("Set AVS_REAL_FIT to the Hitachi FIT recording")
+        }
+        let parsed = try FITParser().parse(url: URL(fileURLWithPath: path))
+        let points = FITMerger.merge([.init(dataPoints: parsed.dataPoints, hrZoneConfig: parsed.hrZoneConfig)]).dataPoints
+        XCTAssertFalse(points.isEmpty)
+        let gains = FITMerger.cumulativeElevationGains(in: points)
+        let total = try XCTUnwrap(gains.last)
+        let unfiltered = zip(points, points.dropFirst()).reduce(0.0) { sum, pair in
+            guard pair.1.timestamp.timeIntervalSince(pair.0.timestamp) <= FITMerger.gapThreshold,
+                  let a = pair.0.altitude, let b = pair.1.altitude else { return sum }
+            return sum + max(0, b - a)
+        }
+        print("Real FIT: \(path), records=\(points.count), start=\(String(describing: points.first?.timestamp)), unfiltered=\(unfiltered), filtered=\(total), watch=392")
+        XCTAssertEqual(gains.count, points.count)
+        XCTAssertTrue(zip(gains, gains.dropFirst()).allSatisfy { $0 <= $1 })
+        XCTAssertEqual(total, 392, accuracy: 39.2)
     }
 }
 
